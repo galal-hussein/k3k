@@ -97,8 +97,15 @@ func kubeletAuth(client kubernetes.Interface, nodeName string, clientCA dynamicc
 // loadClientCA loads the client CA of the virtual cluster API server, used to verify the client
 // certificates presented to the kubelet API (i.e. by the kube-apiserver), and reloads it when it changes
 func loadClientCA(ctx context.Context, client kubernetes.Interface) (dynamiccertificates.CAContentProvider, error) {
-	caProvider, err := dynamiccertificates.NewDynamicCAFromConfigMapController(
-		"client-ca", metav1.NamespaceSystem, "extension-apiserver-authentication", "client-ca-file", client)
+	// the ConfigMap published by the kube-apiserver with its client CA
+	const (
+		purpose   = "client-ca"
+		namespace = metav1.NamespaceSystem
+		name      = "extension-apiserver-authentication"
+		key       = "client-ca-file"
+	)
+
+	caProvider, err := dynamiccertificates.NewDynamicCAFromConfigMapController(purpose, namespace, name, key, client)
 	if err != nil {
 		return nil, err
 	}
