@@ -2,14 +2,21 @@ package k3k_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/pkg/api/v1/pod"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -647,6 +654,282 @@ var _ = Context("In a shared cluster", Label(podTestsLabel), Ordered, func() {
 			}).
 				WithPolling(time.Second).
 				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+	})
+
+	When("creating a Pod with the default serviceaccount token", func() {
+		var virtualPod *corev1.Pod
+
+		BeforeAll(func(ctx context.Context) {
+			var err error
+
+			virtualPod = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: "nginx-",
+					Namespace:    "default",
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "nginx",
+						Image: "nginx",
+					}},
+				},
+			}
+
+			virtualPod, err = virtualCluster.Client.CoreV1().Pods(virtualPod.Namespace).Create(ctx, virtualPod, metav1.CreateOptions{})
+			Expect(err).To(Not(HaveOccurred()))
+		})
+
+		It("should mount a token bound to the virtual Pod", func(ctx context.Context) {
+			hostPodName := translator.NamespacedName(virtualPod)
+
+			Eventually(func(g Gomega) {
+				hostPod, err := k8s.CoreV1().Pods(hostPodName.Namespace).Get(ctx, hostPodName.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+
+				var hostSecretName string
+
+				for _, volume := range hostPod.Spec.Volumes {
+					if strings.HasPrefix(volume.Name, controller.SafeConcatNameWithPrefix("kube-api-access")) && volume.Secret != nil {
+						hostSecretName = volume.Secret.SecretName
+					}
+				}
+
+				g.Expect(hostSecretName).NotTo(BeEmpty())
+
+				hostSecret, err := k8s.CoreV1().Secrets(hostPodName.Namespace).Get(ctx, hostSecretName, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(hostSecret.Data).To(HaveKey("ca.crt"))
+				g.Expect(hostSecret.Data).To(HaveKeyWithValue("namespace", []byte(virtualPod.Namespace)))
+
+				// the secret is garbage collected with the host pod
+				g.Expect(hostSecret.OwnerReferences).To(ContainElement(HaveField("UID", hostPod.UID)))
+
+				// a bound token has an expiration, an audience and a reference to the pod
+				tokenParts := strings.Split(string(hostSecret.Data["token"]), ".")
+				g.Expect(tokenParts).To(HaveLen(3))
+
+				payload, err := base64.RawURLEncoding.DecodeString(tokenParts[1])
+				g.Expect(err).NotTo(HaveOccurred())
+
+				var claims map[string]any
+
+				g.Expect(json.Unmarshal(payload, &claims)).To(Succeed())
+				g.Expect(claims).To(HaveKey("exp"))
+				g.Expect(claims).To(HaveKeyWithValue("aud", Not(BeEmpty())))
+				g.Expect(claims).To(HaveKeyWithValue("kubernetes.io", HaveKeyWithValue("pod", And(
+					HaveKeyWithValue("name", virtualPod.Name),
+					HaveKeyWithValue("uid", string(virtualPod.UID)),
+				))))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+
+		It("should not create a legacy serviceaccount token secret", func(ctx context.Context) {
+			secrets, err := virtualCluster.Client.CoreV1().Secrets(virtualPod.Namespace).List(ctx, metav1.ListOptions{
+				FieldSelector: "type=" + string(corev1.SecretTypeServiceAccountToken),
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(secrets.Items).To(BeEmpty())
+		})
+	})
+
+	When("creating a Pod with the host scheduler annotation", func() {
+		newPod := func(ctx context.Context, annotations map[string]string) *corev1.Pod {
+			GinkgoHelper()
+
+			// create a new namespace for each virtual pod
+			ns, err := virtualCluster.Client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: "custom-scheduler-",
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).To(Not(HaveOccurred()))
+
+			p := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					GenerateName: "nginx-",
+					Namespace:    ns.Name,
+					Annotations:  annotations,
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "nginx",
+						Image: "nginx",
+					}},
+				},
+			}
+
+			p, err = virtualCluster.Client.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{})
+			Expect(err).To(Not(HaveOccurred()))
+
+			return p
+		}
+
+		It("should use the annotated scheduler on the host Pod when it is allowed", func(ctx context.Context) {
+			virtualPod := newPod(ctx, map[string]string{provider.HostSchedulerNameAnnotation: "custom-scheduler"})
+			hostPodName := translator.NamespacedName(virtualPod)
+
+			Eventually(func(g Gomega) {
+				hostPod, err := k8s.CoreV1().Pods(hostPodName.Namespace).Get(ctx, hostPodName.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(hostPod.Spec.SchedulerName).To(Equal("custom-scheduler"))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+
+		It("should not create the host Pod when the annotated scheduler is not allowed", func(ctx context.Context) {
+			virtualPod := newPod(ctx, map[string]string{provider.HostSchedulerNameAnnotation: "not-allowed-scheduler"})
+
+			Eventually(func(g Gomega) {
+				eventList, err := virtualCluster.Client.CoreV1().Events(virtualPod.Namespace).List(ctx, metav1.ListOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(len(eventList.Items) > 0).To(BeTrue())
+
+				var providerFailedEvent *corev1.Event
+
+				for _, event := range eventList.Items {
+					if event.Type == corev1.EventTypeWarning && event.Reason == "ProviderCreateFailed" {
+						providerFailedEvent = &event
+						break
+					}
+				}
+
+				g.Expect(providerFailedEvent).NotTo(BeNil())
+				g.Expect(providerFailedEvent.Message).To(ContainSubstring(`scheduler "not-allowed-scheduler" is not allowed for this cluster`))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+
+		It("should use the default scheduler on the host Pod without the annotation", func(ctx context.Context) {
+			virtualPod := newPod(ctx, nil)
+			hostPodName := translator.NamespacedName(virtualPod)
+
+			Eventually(func(g Gomega) {
+				hostPod, err := k8s.CoreV1().Pods(hostPodName.Namespace).Get(ctx, hostPodName.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(hostPod.Spec.SchedulerName).To(Equal(corev1.DefaultSchedulerName))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+
+		It("should not create the host pod when the allowed custom schedulers is empty and the pod is annotated", func(ctx context.Context) {
+			origCluster := virtualCluster.Cluster.DeepCopy()
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(origCluster), origCluster)
+			Expect(err).ToNot(HaveOccurred())
+
+			origCluster.Spec.AllowedHostSchedulers = nil
+			err = k8sClient.Update(ctx, origCluster)
+			Expect(err).ToNot(HaveOccurred())
+
+			virtualPod := newPod(ctx, map[string]string{provider.HostSchedulerNameAnnotation: "empty-allowed-schedulers"})
+
+			Eventually(func(g Gomega) {
+				eventList, err := virtualCluster.Client.CoreV1().Events(virtualPod.Namespace).List(ctx, metav1.ListOptions{})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(len(eventList.Items) > 0).To(BeTrue())
+
+				var providerFailedEvent *corev1.Event
+
+				for _, event := range eventList.Items {
+					if event.Type == corev1.EventTypeWarning && event.Reason == "ProviderCreateFailed" {
+						providerFailedEvent = &event
+						break
+					}
+				}
+
+				g.Expect(providerFailedEvent).NotTo(BeNil())
+				g.Expect(providerFailedEvent.Message).To(ContainSubstring(`scheduler "empty-allowed-schedulers" is not allowed for this cluster`))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Minute).
+				Should(Succeed())
+		})
+	})
+
+	When("port forwarding to a Pod", func() {
+		It("should serve the nginx default page", func(ctx context.Context) {
+			nginxPod, _ := virtualCluster.NewNginxPod("")
+
+			By("Port forwarding to the nginx Pod")
+
+			localPort := virtualCluster.PortForward(nginxPod, 80)
+			url := fmt.Sprintf("http://127.0.0.1:%d", localPort)
+
+			By("Checking the nginx default page is served through the port forward")
+
+			// do multiple requests, since each one is forwarded with a different connection
+			for range 3 {
+				Eventually(func(g Gomega) {
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+					g.Expect(err).To(Not(HaveOccurred()))
+
+					resp, err := http.DefaultClient.Do(req)
+					g.Expect(err).To(Not(HaveOccurred()))
+
+					defer func() {
+						g.Expect(resp.Body.Close()).To(Succeed())
+					}()
+
+					body, err := io.ReadAll(resp.Body)
+					g.Expect(err).To(Not(HaveOccurred()))
+
+					g.Expect(resp.StatusCode).To(Equal(http.StatusOK))
+					g.Expect(string(body)).To(ContainSubstring("Welcome to nginx!"))
+				}).
+					WithPolling(time.Second).
+					WithTimeout(time.Second * 30).
+					Should(Succeed())
+			}
+		})
+	})
+
+	When("calling the kubelet API from a Pod", func() {
+		var (
+			nginxPod   *corev1.Pod
+			kubeletURL string
+		)
+
+		BeforeAll(func(ctx context.Context) {
+			nginxPod, _ = virtualCluster.NewNginxPod("")
+
+			agentPods := listAgentPods(ctx, virtualCluster)
+			Expect(agentPods).To(Not(BeEmpty()))
+
+			agentPod := agentPods[0]
+			kubeletPort := agentPod.Spec.Containers[0].Ports[0].ContainerPort
+			kubeletURL = "https://" + net.JoinHostPort(agentPod.Status.PodIP, strconv.Itoa(int(kubeletPort)))
+		})
+
+		It("should reject unauthenticated requests", func() {
+			// the exec itself goes through the virtual cluster API server, authenticated with its client certificate
+			Eventually(func(g Gomega) {
+				stdout, _, err := virtualCluster.ExecCmd(nginxPod, "curl -sk -o /dev/null -w '%{http_code}' "+kubeletURL+"/runningpods/")
+				g.Expect(err).To(Not(HaveOccurred()))
+				g.Expect(stdout).To(Equal("401"))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Second * 30).
+				Should(Succeed())
+		})
+
+		It("should serve the readyz endpoint without authentication", func() {
+			Eventually(func(g Gomega) {
+				stdout, _, err := virtualCluster.ExecCmd(nginxPod, "curl -sk "+kubeletURL+"/readyz")
+				g.Expect(err).To(Not(HaveOccurred()))
+				g.Expect(stdout).To(Equal("ok"))
+			}).
+				WithPolling(time.Second).
+				WithTimeout(time.Second * 30).
 				Should(Succeed())
 		})
 	})
