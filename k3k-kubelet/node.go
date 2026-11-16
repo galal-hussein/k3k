@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -16,22 +16,22 @@ import (
 	"k8s.io/kubernetes/pkg/probe"
 	"k8s.io/kubernetes/pkg/probe/tcp"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/rancher/k3k/pkg/controller"
 	"github.com/rancher/k3k/pkg/controller/cluster/server"
 	"github.com/rancher/k3k/pkg/k3s"
 )
 
-func (k *kubelet) registerNode(agentIP, podIP string, cfg config) error {
-	k3sClient := newK3sClient(cfg, k.token, agentIP, podIP)
-
-	clientCA, err := loadClientCA(k3sClient)
-	if err != nil {
-		return fmt.Errorf("unable to get client ca: %w", err)
-	}
-
-	tlsConfig, err := loadTLSConfig(k3sClient, clientCA)
+func (k *kubelet) registerNode(ctx context.Context, agentIP, podIP string, cfg config) error {
+	tlsConfig, err := loadTLSConfig(cfg, k.token, agentIP, podIP)
 	if err != nil {
 		return fmt.Errorf("unable to get tls config: %w", err)
+	}
+
+	clientCA, err := loadClientCA(ctx, k.virtClient)
+	if err != nil {
+		return fmt.Errorf("unable to get client ca: %w", err)
 	}
 
 	auth, err := kubeletAuth(k.virtClient, k.name, clientCA)
@@ -91,59 +91,60 @@ func kubeletHandler(auth nodeutil.Auth, routes, readyzHandler http.Handler) http
 // kubeletAuth authenticates the kubelet API requests with client certificates signed by the
 // virtual cluster client CA or with bearer tokens (TokenReview), and authorizes them against
 // the virtual cluster API server (SubjectAccessReview), like a real kubelet in webhook mode.
-func kubeletAuth(client kubernetes.Interface, nodeName string, clientCA []byte) (nodeutil.Auth, error) {
-	caProvider, err := dynamiccertificates.NewStaticCAContent("client-ca", clientCA)
-	if err != nil {
-		return nil, err
-	}
-
+func kubeletAuth(client kubernetes.Interface, nodeName string, clientCA dynamiccertificates.CAContentProvider) (nodeutil.Auth, error) {
 	return nodeutil.WebhookAuth(client, nodeName, func(c *nodeutil.WebhookAuthConfig) error {
-		c.AuthnConfig.ClientCertificateCAContentProvider = caProvider
+		c.AuthnConfig.ClientCertificateCAContentProvider = clientCA
 		return nil
 	})
 }
 
-func newK3sClient(cfg config, token, agentIP, podIP string) *k3s.Client {
+// loadClientCA loads the client CA of the virtual cluster API server, used to verify the client
+// certificates presented to the kubelet API (i.e. by the kube-apiserver), and reloads it when it changes
+func loadClientCA(ctx context.Context, client kubernetes.Interface) (dynamiccertificates.CAContentProvider, error) {
+	caProvider, err := dynamiccertificates.NewDynamicCAFromConfigMapController(
+		"client-ca", metav1.NamespaceSystem, "extension-apiserver-authentication", "client-ca-file", client)
+	if err != nil {
+		return nil, err
+	}
+
+	// Run starts the informer the CA is read from, and keeps the CA updated
+	go caProvider.Run(ctx, 1)
+
+	// wait for the first load, so the kubelet API doesn't start without the CA
+	err = retry.OnError(controller.Backoff, func(error) bool {
+		return true
+	}, func() error {
+		if len(caProvider.CurrentCABundleContent()) == 0 {
+			return errors.New("client ca not loaded yet")
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to load client ca: %w", err)
+	}
+
+	return caProvider, nil
+}
+
+// loadTLSConfig function will request kubelet serving crt from k3s server and will use it to
+// register a new node to the server, note that we use serving cert to allow adding IPSans to
+// the certificate request
+func loadTLSConfig(cfg config, token, agentIP, podIP string) (*tls.Config, error) {
 	serviceName := fmt.Sprintf("%s.%s", server.ServiceName(cfg.ClusterName), cfg.ClusterNamespace)
 
-	return k3s.New(k3s.ClientConfig{
+	client := k3s.New(k3s.ClientConfig{
 		ServerIP: serviceName,
 		Token:    token,
 		AgentIP:  agentIP,
 		PodIP:    podIP,
 		NodeName: controller.SafeConcatName(cfg.ClusterName, "server-0"),
 	})
-}
 
-// loadClientCA requests the client CA from the k3s server, used to verify the client
-// certificates presented to the kubelet API (i.e. by the kube-apiserver)
-func loadClientCA(client *k3s.Client) ([]byte, error) {
-	var clientCA []byte
-
-	err := retry.OnError(controller.Backoff, func(err error) bool {
-		return errors.Is(err, k3s.ErrServerNotReady)
-	}, func() error {
-		var err error
-
-		clientCA, err = client.GetClientCA()
-
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to request client ca: %w", err)
-	}
-
-	return clientCA, nil
-}
-
-// loadTLSConfig function will request kubelet serving crt from k3s server and will use it to
-// register a new node to the server, note that we use serving cert to allow adding IPSans to
-// the certificate request
-func loadTLSConfig(client *k3s.Client, clientCA []byte) (*tls.Config, error) {
 	var tlsCrt *tls.Certificate
 
 	err := retry.OnError(controller.Backoff, func(err error) bool {
-		return errors.Is(err, k3s.ErrServerNotReady)
+		return err == k3s.ErrServerNotReady
 	}, func() error {
 		var err error
 
@@ -155,17 +156,11 @@ func loadTLSConfig(client *k3s.Client, clientCA []byte) (*tls.Config, error) {
 		return nil, fmt.Errorf("unable to request serving kubelet certificate: %w", err)
 	}
 
-	clientCAs := x509.NewCertPool()
-	if !clientCAs.AppendCertsFromPEM(clientCA) {
-		return nil, errors.New("unable to parse client ca: no valid PEM certificates found")
-	}
-
 	// client certificates are optional since callers like metrics-server authenticate with bearer tokens,
-	// but when presented they must be signed by the client CA
+	// and they are verified against the client CA by the authenticator, like the kubelet does
 	return &tls.Config{
 		Certificates: []tls.Certificate{*tlsCrt},
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequestClientCert,
 		MinVersion:   tls.VersionTLS12,
 	}, nil
 }
