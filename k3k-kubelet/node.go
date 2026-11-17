@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -114,22 +113,10 @@ func loadClientCA(ctx context.Context, client kubernetes.Interface) (dynamiccert
 		return nil, err
 	}
 
-	// Run starts the informer the CA is read from, and keeps the CA updated
+	// Run loads the CA in the background and keeps it updated. Startup doesn't wait for it, since
+	// the virtual cluster API server can be unreachable (i.e. while restarting): until the CA is
+	// loaded, client certificates are rejected
 	go caProvider.Run(ctx, 1)
-
-	// wait for the first load, so the kubelet API doesn't start without the CA
-	err = retry.OnError(controller.Backoff, func(error) bool {
-		return true
-	}, func() error {
-		if len(caProvider.CurrentCABundleContent()) == 0 {
-			return errors.New("client ca not loaded yet")
-		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unable to load client ca: %w", err)
-	}
 
 	return caProvider, nil
 }
