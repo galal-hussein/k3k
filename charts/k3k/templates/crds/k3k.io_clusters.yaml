@@ -1423,11 +1423,14 @@ spec:
                     description: |-
                       StorageRequestSize is the requested size for the PVC.
                       This field is only relevant in "dynamic" mode.
+                      It must be greater than zero.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                     x-kubernetes-validations:
                     - message: field is immutable
                       rule: self == oldSelf
+                    - message: storageRequestSize must be greater than zero
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
                   type:
                     default: dynamic
                     description: Type specifies the persistence mode.
