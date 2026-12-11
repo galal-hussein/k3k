@@ -147,6 +147,7 @@ func Test_validate(t *testing.T) {
 			storageSize: "0",
 			wantErr:     "storageRequestSize must be greater than zero",
 		},
+		{
 			name:     "tokenSecretRef without a namespace",
 			tokenRef: &corev1.SecretReference{Name: "token"},
 		},
