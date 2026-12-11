@@ -41,7 +41,7 @@ func (k *kubelet) registerNode(ctx context.Context, agentIP, podIP string, cfg c
 		k.newProviderFunc(cfg),
 		nodeutil.WithClient(k.virtClient),
 		nodeutil.AttachProviderRoutes(mux),
-		nodeOpt(kubeletHandler(auth, mux, readyz(cfg.ServerIP)), tlsConfig, cfg.KubeletPort),
+		nodeOpt(kubeletHandler(auth, mux), tlsConfig, cfg.KubeletPort),
 		func(c *nodeutil.NodeConfig) error {
 			c.EventRecorder = k.virtEventRecorder
 			return nil
@@ -72,15 +72,9 @@ func nodeOpt(handler http.Handler, tlsConfig *tls.Config, port int) nodeutil.Nod
 	}
 }
 
-// kubeletHandler serves /readyz without authentication (used by the pod readiness probe)
-// and authenticates and authorizes every other request
-func kubeletHandler(auth nodeutil.Auth, routes, readyzHandler http.Handler) http.Handler {
-	handler := http.NewServeMux()
-
-	handler.Handle("/readyz", readyzHandler)
-	handler.Handle("/", nodeutil.WithAuth(auth, routes))
-
-	return handler
+// kubeletHandler authenticates and authorizes every request
+func kubeletHandler(auth nodeutil.Auth, routes http.Handler) http.Handler {
+	return nodeutil.WithAuth(auth, routes)
 }
 
 // kubeletAuth authenticates the kubelet API requests with client certificates signed by the
@@ -133,7 +127,7 @@ func loadTLSConfig(cfg config, token, agentIP, podIP string) (*tls.Config, error
 
 	var tlsCrt *tls.Certificate
 
-	err := retry.OnError(controller.Backoff, func(err error) bool {
+	if err := retry.OnError(controller.Backoff, func(err error) bool {
 		return err == k3s.ErrServerNotReady
 	}, func() error {
 		var err error

@@ -26,8 +26,7 @@ func (denyAuth) AuthenticateRequest(*http.Request) (*authenticator.Response, boo
 	return nil, false, nil
 }
 
-// Test_KubeletHandler checks that only /readyz is served without authentication (it's used by the
-// pod readiness probe), and that every other path goes through the auth to the provider routes
+// Test_KubeletHandler checks that every path goes through the auth to the provider routes
 func Test_KubeletHandler(t *testing.T) {
 	stub := func(body string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -43,14 +42,6 @@ func Test_KubeletHandler(t *testing.T) {
 		expectStatus int
 		expectBody   string
 	}{
-		{
-			name:         "readyz is served without authentication",
-			auth:         newDenyAuth(),
-			method:       http.MethodGet,
-			path:         "/readyz",
-			expectStatus: http.StatusOK,
-			expectBody:   "ready",
-		},
 		{
 			name:         "running pods requires authentication",
 			auth:         newDenyAuth(),
@@ -91,7 +82,7 @@ func Test_KubeletHandler(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := kubeletHandler(tt.auth, stub("routes"), stub("ready"))
+			handler := kubeletHandler(tt.auth, stub("routes"))
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
