@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -95,25 +97,35 @@ func (c *VirtualClusterPolicyReconciler) cleanupNamespaces(ctx context.Context) 
 			}
 		}
 
-		deleteOpts := []client.DeleteAllOfOption{
-			client.InNamespace(ns.Name),
-			client.MatchingLabelsSelector{Selector: selector},
-		}
-
-		if err := c.Client.DeleteAllOf(ctx, &networkingv1.NetworkPolicy{}, deleteOpts...); err != nil {
+		if err := c.listAndDelete(ctx, &networkingv1.NetworkPolicyList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 			return err
 		}
 
-		if err := c.Client.DeleteAllOf(ctx, &corev1.ResourceQuota{}, deleteOpts...); err != nil {
+		if err := c.listAndDelete(ctx, &corev1.ResourceQuotaList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 			return err
 		}
 
-		if err := c.Client.DeleteAllOf(ctx, &corev1.LimitRange{}, deleteOpts...); err != nil {
+		if err := c.listAndDelete(ctx, &corev1.LimitRangeList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+func (c *VirtualClusterPolicyReconciler) listAndDelete(ctx context.Context, objList client.ObjectList, listOpts ...client.ListOption) error {
+	if err := c.Client.List(ctx, objList, listOpts...); err != nil {
+		return err
+	}
+
+	return meta.EachListItem(objList, func(o runtime.Object) error {
+		obj, ok := o.(client.Object)
+		if !ok {
+			return fmt.Errorf("unexpected list item type %T", o)
+		}
+
+		return client.IgnoreNotFound(c.Client.Delete(ctx, obj))
+	})
 }
 
 // clearPolicyFieldsForClustersInNamespace sets the policy status on Cluster objects in the given namespace to nil.
