@@ -97,15 +97,16 @@ func (c *VirtualClusterPolicyReconciler) cleanupNamespaces(ctx context.Context) 
 			}
 		}
 
-		if err := c.listAndDelete(ctx, &networkingv1.NetworkPolicyList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		listOpts := client.ListOptions{Namespace: ns.Name, LabelSelector: selector}
+		if err := c.listAndDelete(ctx, &networkingv1.NetworkPolicyList{}, &listOpts); err != nil {
 			return err
 		}
 
-		if err := c.listAndDelete(ctx, &corev1.ResourceQuotaList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		if err := c.listAndDelete(ctx, &corev1.ResourceQuotaList{}, &listOpts); err != nil {
 			return err
 		}
 
-		if err := c.listAndDelete(ctx, &corev1.LimitRangeList{}, client.InNamespace(ns.Name), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		if err := c.listAndDelete(ctx, &corev1.LimitRangeList{}, &listOpts); err != nil {
 			return err
 		}
 	}
